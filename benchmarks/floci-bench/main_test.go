@@ -3,6 +3,7 @@ package main
 import (
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/tropnikovvl/s3-bucket-exporter/internal/auth"
 )
 
@@ -36,4 +37,10 @@ func TestBenchAuthConfigMatchesExporterPool(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLatencyMarker(t *testing.T) {
+	assert.Equal(t, "", latencyMarker(0, 300000, 256, "flat"))
+	assert.Equal(t, keyFor(150000, 300000, 256, "flat"), latencyMarker(0.5, 300000, 256, "flat"))
+	assert.Equal(t, keyFor(297000, 300000, 256, "nested"), latencyMarker(0.99, 300000, 256, "nested"))
 }

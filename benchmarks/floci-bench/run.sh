@@ -12,7 +12,7 @@
 #   TARGET=s3 BUCKET=my-empty-bucket REGION=us-east-1 ./benchmarks/floci-bench/run.sh
 #
 # Other knobs: DO_SEED (default true), RUNS (0 = seed only), CLEANUP,
-# OBJ_SIZE, PREFIXES, SEED_WORKERS, CONCURRENCY, ENDPOINT, ACCESS_KEY, SECRET_KEY.
+# LATENCY, LATENCY_REPS, VERIFY, OBJ_SIZE, PREFIXES, SEED_WORKERS, CONCURRENCY, ENDPOINT, ACCESS_KEY, SECRET_KEY.
 set -euo pipefail
 
 TARGET="${TARGET:-floci}" # floci | s3
@@ -30,6 +30,9 @@ SEED_WORKERS="${SEED_WORKERS:-64}"
 CONCURRENCY="${CONCURRENCY:-25}"
 RUNS="${RUNS:-3}"
 DO_SEED="${DO_SEED:-true}"
+LATENCY="${LATENCY:-false}"       # true = page vs MaxKeys=2 probe latency table
+LATENCY_REPS="${LATENCY_REPS:-5}"
+VERIFY="${VERIFY:-false}"         # true = fail a run whose counts differ from the seed (needs DO_SEED=true)
 
 # Run from the repo root (two levels up from this script).
 cd "$(dirname "$0")/../.."
@@ -105,6 +108,8 @@ args=(
 )
 if [ -n "$ACCESS_KEY" ]; then args+=(-access-key "$ACCESS_KEY"); fi
 if [ -n "$SECRET_KEY" ]; then args+=(-secret-key "$SECRET_KEY"); fi
+if [ "$LATENCY" = "true" ]; then args+=(-latency -latency-reps "$LATENCY_REPS"); fi
+if [ "$VERIFY" = "true" ]; then args+=(-verify); fi
 if [ "$DO_SEED" = "true" ]; then args+=(-seed); fi
 if [ "$CLEANUP" = "true" ]; then args+=(-cleanup); fi
 

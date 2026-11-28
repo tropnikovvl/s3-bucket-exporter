@@ -112,6 +112,12 @@ structure via the `/` delimiter and lists key ranges concurrently. The total
 number of in-flight S3 LIST operations across all buckets and ranges is bounded
 by `S3_MAX_CONCURRENCY`.
 
+Flat and skewed buckets are split adaptively at run time: idle workers find a
+split key inside a range that is still being listed. This sends extra
+`MaxKeys=2` LIST requests, billed as LIST requests on AWS. On backends where
+such a probe costs about as much as a full page, the exporter turns adaptive
+splitting off for that scrape.
+
 ## Authentication
 
 The exporter automatically detects the authentication method based on the provided configuration. Credentials are cached and refreshed proactively before their actual expiry (the cache TTL is derived from the credentials' actual expiry).
