@@ -62,8 +62,16 @@ func run() int {
 	seedWorkers := flag.Int("seed-workers", 64, "Concurrent PUTs while seeding")
 
 	concurrency := flag.Int("concurrency", 25, "maxConcurrency passed to S3UsageInfo")
-	runs := flag.Int("runs", 1, "How many times to measure the listing")
+	runs := flag.Int("runs", 1, "How many times to measure the listing (0 = skip)")
+	latency := flag.Bool("latency", false, "Measure page vs MaxKeys=2 probe latency before the listing runs")
+	latencyReps := flag.Int("latency-reps", 5, "Sequential calls per latency cell (median is reported)")
+	verify := flag.Bool("verify", false, "With -seed: fail a run whose counts differ from the seeded data")
 	flag.Parse()
+
+	if *verify && !*seed {
+		fmt.Fprintln(os.Stderr, "error: -verify requires -seed (expected counts come from the seed parameters)")
+		return 2
+	}
 
 	if *objSize > maxObjSize {
 		fmt.Fprintf(os.Stderr, "error: -obj-size must not exceed %d bytes\n", maxObjSize)
@@ -119,7 +127,19 @@ func run() int {
 		}
 	}
 
-	if err := measure(ctx, client, *bucket, *region, *concurrency, *runs); err != nil {
+	if *latency {
+		if err := measureLatency(ctx, client, *bucket, *objects, *prefixes, *layout, *latencyReps); err != nil {
+			fmt.Fprintf(os.Stderr, "latency error: %v\n", err)
+			return 1
+		}
+	}
+
+	var want *listingCounts
+	if *verify {
+		w := expectedCounts(*objects, *objSize, *versions, *deleteMarkers)
+		want = &w
+	}
+	if err := measure(ctx, client, *bucket, *region, *concurrency, *runs, want); err != nil {
 		fmt.Fprintf(os.Stderr, "measure error: %v\n", err)
 		return 1
 	}
@@ -171,9 +191,8 @@ func selectEven(i, total, count int) bool {
 }
 
 func seedBucket(ctx context.Context, client *s3.Client, bucket string, objects, objSize int, layout string, prefixes, workers, versions, deleteMarkers int) error {
-	_, err := client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String(bucket)})
-	if err != nil && !alreadyExists(err) {
-		return fmt.Errorf("create bucket: %w", err)
+	if err := ensureBucket(ctx, client, bucket); err != nil {
+		return err
 	}
 
 	if versions > 0 || deleteMarkers > 0 {
@@ -271,6 +290,25 @@ func seedBucket(ctx context.Context, client *s3.Client, bucket string, objects, 
 	return nil
 }
 
+// ensureBucket creates the bucket only when HeadBucket cannot see it. Outside
+// us-east-1, AWS rejects CreateBucket without a LocationConstraint
+// (IllegalLocationConstraintException), so the client's region is passed.
+func ensureBucket(ctx context.Context, client *s3.Client, bucket string) error {
+	if _, err := client.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String(bucket)}); err == nil {
+		return nil
+	}
+	in := &s3.CreateBucketInput{Bucket: aws.String(bucket)}
+	if region := client.Options().Region; region != "" && region != "us-east-1" {
+		in.CreateBucketConfiguration = &types.CreateBucketConfiguration{
+			LocationConstraint: types.BucketLocationConstraint(region),
+		}
+	}
+	if _, err := client.CreateBucket(ctx, in); err != nil && !alreadyExists(err) {
+		return fmt.Errorf("create bucket: %w", err)
+	}
+	return nil
+}
+
 func alreadyExists(err error) bool {
 	var owned *types.BucketAlreadyOwnedByYou
 	var exists *types.BucketAlreadyExists
@@ -279,7 +317,9 @@ func alreadyExists(err error) bool {
 		strings.Contains(err.Error(), "BucketAlreadyExists")
 }
 
-func measure(ctx context.Context, client controllers.S3ClientInterface, bucket, region string, concurrency, runs int) error {
+// measure lists the bucket runs times and prints counts and timings. With a
+// non-nil want, a run whose counts differ from want fails the measurement.
+func measure(ctx context.Context, client controllers.S3ClientInterface, bucket, region string, concurrency, runs int, want *listingCounts) error {
 	fmt.Printf("Measuring S3UsageInfo (concurrency=%d, runs=%d)...\n", concurrency, runs)
 	durations := make([]time.Duration, 0, runs)
 	for r := 1; r <= runs; r++ {
@@ -304,6 +344,15 @@ func measure(ctx context.Context, client controllers.S3ClientInterface, bucket, 
 		}
 		fmt.Printf("  run %d: objects=%.0f  versions=%.0f  deleteMarkers=%.0f  size=%s  duration=%s  (%.0f entries/s)\n",
 			r, current, versions, summary.DeleteMarkers, humanizeBytes(int64(size)), elapsed.Round(time.Millisecond), rate)
+		if want != nil {
+			got := listingCounts{current: current, noncurrent: versions, deleteMarkers: summary.DeleteMarkers, size: size}
+			if err := checkCounts(got, *want); err != nil {
+				return fmt.Errorf("run %d: %w", r, err)
+			}
+		}
+	}
+	if want != nil && runs > 0 {
+		fmt.Println("  counts verified against the seeded data")
 	}
 
 	if runs > 1 {

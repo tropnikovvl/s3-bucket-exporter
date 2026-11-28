@@ -3,8 +3,8 @@ package controllers
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sort"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -53,6 +53,7 @@ func (l *limitedClient) ListObjectVersions(ctx context.Context, in *s3.ListObjec
 		return nil, err
 	}
 	defer l.sem.Release(1)
+	defer recordCall(ctx, time.Now()) // starts after Acquire: queue wait is excluded
 	return l.S3ClientInterface.ListObjectVersions(ctx, in, optFns...)
 }
 
@@ -61,6 +62,7 @@ func (l *limitedClient) ListObjectsV2(ctx context.Context, in *s3.ListObjectsV2I
 		return nil, err
 	}
 	defer l.sem.Release(1)
+	defer recordCall(ctx, time.Now()) // starts after Acquire: queue wait is excluded
 	return l.S3ClientInterface.ListObjectsV2(ctx, in, optFns...)
 }
 
@@ -72,15 +74,72 @@ func (l *limitedClient) GetBucketVersioning(ctx context.Context, in *s3.GetBucke
 	return l.S3ClientInterface.GetBucketVersioning(ctx, in, optFns...)
 }
 
+// callTimer collects the time spent inside S3 calls made with its context,
+// measured after limitedClient acquires the budget. The cost guard uses it so
+// that time queued behind other buckets does not count as page or probe
+// latency.
+type callTimer struct {
+	d   time.Duration
+	set bool // a limitedClient call recorded into d
+}
+
+type callTimerKey struct{}
+
+// withCallTimer returns a context whose limitedClient calls record into the
+// returned timer. A context and its timer serve one goroutine at a time.
+func withCallTimer(ctx context.Context) (context.Context, *callTimer) {
+	t := &callTimer{}
+	return context.WithValue(ctx, callTimerKey{}, t), t
+}
+
+// elapsed returns the recorded call time, or the wall time since start when
+// no limitedClient recorded one (an unwrapped client).
+func (t *callTimer) elapsed(start time.Time) time.Duration {
+	if t.set {
+		return t.d
+	}
+	return time.Since(start)
+}
+
+func recordCall(ctx context.Context, start time.Time) {
+	if t, ok := ctx.Value(callTimerKey{}).(*callTimer); ok {
+		t.d += time.Since(start)
+		t.set = true
+	}
+}
+
 // listRange lists the half-open range (lo, hi] of a bucket to completion with
 // the API selected by mode. lo == "" starts at the first key; hi == "" lists to
 // the end. It returns per-storage-class metrics and the delete-marker count.
 func listRange(ctx context.Context, client S3ClientInterface, bucket, lo, hi string, mode listMode) (map[string]StorageClassMetrics, float64, error) {
-	if mode == modeObjectsV2 {
-		sc, err := listRangeObjectsV2(ctx, client, bucket, lo, hi)
-		return sc, 0, err
+	storageClasses := make(map[string]StorageClassMetrics)
+	var deleteMarkers float64
+	p := newPager(client, bucket, lo, mode)
+	for {
+		es, truncated, err := p.next(ctx)
+		if err != nil {
+			return nil, 0, err
+		}
+		crossed := false
+		for _, e := range es {
+			skip, stop := rangeCheck(e.key, lo, hi)
+			if stop {
+				crossed = true
+				break
+			}
+			if skip {
+				continue
+			}
+			if e.deleteMarker {
+				deleteMarkers++
+				continue
+			}
+			addObject(storageClasses, e.storageClass, e.size, e.current)
+		}
+		if crossed || !truncated {
+			return storageClasses, deleteMarkers, nil
+		}
 	}
-	return listRangeVersions(ctx, client, bucket, lo, hi)
 }
 
 // rangeCheck places key relative to the half-open range (lo, hi]: stop when
@@ -112,6 +171,18 @@ func addObject(storageClasses map[string]StorageClassMetrics, storageClass strin
 	storageClasses[storageClass] = m
 }
 
+// mergeStorageClasses adds every metric in src into dst.
+func mergeStorageClasses(dst, src map[string]StorageClassMetrics) {
+	for sc, m := range src {
+		d := dst[sc]
+		d.CurrentSize += m.CurrentSize
+		d.CurrentObjectNumber += m.CurrentObjectNumber
+		d.NoncurrentSize += m.NoncurrentSize
+		d.NoncurrentObjectNumber += m.NoncurrentObjectNumber
+		dst[sc] = d
+	}
+}
+
 // logListError logs a failed listing call: a cancelled or expired scrape is a
 // warning, anything else an error.
 func logListError(bucket, what string, err error) {
@@ -120,128 +191,6 @@ func logListError(bucket, what string, err error) {
 		return
 	}
 	log.Errorf("Failed to list %s for bucket %s: %v", what, bucket, err)
-}
-
-// listRangeVersions lists (lo, hi] via ListObjectVersions. It carries both
-// KeyMarker and VersionIdMarker across pages so versions of a key that straddle
-// a page boundary are not lost, and stops once a returned key exceeds hi.
-func listRangeVersions(ctx context.Context, client S3ClientInterface, bucket, lo, hi string) (map[string]StorageClassMetrics, float64, error) {
-	storageClasses := make(map[string]StorageClassMetrics)
-	var deleteMarkers float64
-
-	var keyMarker, versionMarker *string
-	if lo != "" {
-		keyMarker = aws.String(lo)
-	}
-
-	for {
-		page, err := client.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{
-			Bucket:          aws.String(bucket),
-			KeyMarker:       keyMarker,
-			VersionIdMarker: versionMarker,
-		})
-		if err != nil {
-			logListError(bucket, "object versions", err)
-			return nil, 0, err
-		}
-
-		crossed := false
-		for _, ver := range page.Versions {
-			skip, stop := rangeCheck(aws.ToString(ver.Key), lo, hi)
-			if stop {
-				crossed = true
-				break
-			}
-			if skip {
-				continue
-			}
-			addObject(storageClasses, string(ver.StorageClass), aws.ToInt64(ver.Size), aws.ToBool(ver.IsLatest))
-		}
-		for _, dm := range page.DeleteMarkers {
-			skip, stop := rangeCheck(aws.ToString(dm.Key), lo, hi)
-			if stop {
-				crossed = true
-				break
-			}
-			if skip {
-				continue
-			}
-			deleteMarkers++
-		}
-
-		if crossed || !aws.ToBool(page.IsTruncated) {
-			break
-		}
-		keyMarker = page.NextKeyMarker
-		versionMarker = page.NextVersionIdMarker
-	}
-
-	return storageClasses, deleteMarkers, nil
-}
-
-// listRangeObjectsV2 lists (lo, hi] via ListObjectsV2. Every object is
-// current; there are no delete markers. StartAfter carries the lower bound on
-// the first request, ContinuationToken on the rest.
-func listRangeObjectsV2(ctx context.Context, client S3ClientInterface, bucket, lo, hi string) (map[string]StorageClassMetrics, error) {
-	storageClasses := make(map[string]StorageClassMetrics)
-
-	var startAfter, token *string
-	if lo != "" {
-		startAfter = aws.String(lo)
-	}
-	// floor is the exclusive lower bound actually enforced: lo, or the last key
-	// already counted after a tokenless resume (StartAfter may be inclusive).
-	floor, resumed := lo, false
-
-	for {
-		page, err := client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
-			Bucket:            aws.String(bucket),
-			StartAfter:        startAfter,
-			ContinuationToken: token,
-		})
-		if err != nil {
-			logListError(bucket, "objects", err)
-			return nil, err
-		}
-
-		crossed := false
-		lastKey := ""
-		for _, obj := range page.Contents {
-			lastKey = aws.ToString(obj.Key)
-			skip, stop := rangeCheck(lastKey, floor, hi)
-			if stop {
-				crossed = true
-				break
-			}
-			if skip {
-				continue
-			}
-			addObject(storageClasses, string(obj.StorageClass), aws.ToInt64(obj.Size), true)
-		}
-
-		if resumed && lastKey <= floor {
-			return nil, fmt.Errorf("bucket %s: ListObjectsV2 made no progress after resuming at %q", bucket, floor)
-		}
-		resumed = false
-		if crossed || !aws.ToBool(page.IsTruncated) {
-			break
-		}
-		if aws.ToString(page.NextContinuationToken) == "" {
-			// Some backends omit the token on truncated pages: resume after the
-			// last key seen, or fail rather than report a partial count.
-			if lastKey == "" {
-				return nil, fmt.Errorf("bucket %s: truncated ListObjectsV2 page with no continuation token and no keys", bucket)
-			}
-			log.Debugf("Bucket %s: truncated ListObjectsV2 page without a continuation token, resuming after %q", bucket, lastKey)
-			startAfter, token = aws.String(lastKey), nil
-			floor, resumed = lastKey, true
-			continue
-		}
-		startAfter = nil
-		token = page.NextContinuationToken
-	}
-
-	return storageClasses, nil
 }
 
 // listChildPrefixes returns the CommonPrefixes directly under prefix from one

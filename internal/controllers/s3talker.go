@@ -100,14 +100,7 @@ func S3UsageInfo(ctx context.Context, s3Region string, s3Client S3ClientInterfac
 		bucket := r.bucket
 		summary.S3Buckets = append(summary.S3Buckets, bucket)
 		summary.DeleteMarkers += bucket.DeleteMarkers
-		for storageClass, metrics := range bucket.StorageClasses {
-			summaryMetrics := summary.StorageClasses[storageClass]
-			summaryMetrics.CurrentSize += metrics.CurrentSize
-			summaryMetrics.CurrentObjectNumber += metrics.CurrentObjectNumber
-			summaryMetrics.NoncurrentSize += metrics.NoncurrentSize
-			summaryMetrics.NoncurrentObjectNumber += metrics.NoncurrentObjectNumber
-			summary.StorageClasses[storageClass] = summaryMetrics
-		}
+		mergeStorageClasses(summary.StorageClasses, bucket.StorageClasses)
 		log.Debugf("Bucket size and objects count: %v", bucket)
 	}
 
@@ -148,42 +141,17 @@ func calculateBucketMetrics(ctx context.Context, bucketName string, s3Client S3C
 	}
 	bounds := coalesceBoundaries(raw, shards)
 
-	// Build contiguous (lo, hi] ranges: (",b1], (b1,b2], …, (bn,"].
-	los := append([]string{""}, bounds...)
-	his := append(append([]string{}, bounds...), "")
-
-	type rangeResult struct {
-		storageClasses map[string]StorageClassMetrics
-		deleteMarkers  float64
+	var (
+		merged        map[string]StorageClassMetrics
+		deleteMarkers float64
+	)
+	if shards < 2 {
+		merged, deleteMarkers, err = listRange(ctx, s3Client, bucketName, "", "", mode)
+	} else {
+		merged, deleteMarkers, err = listRangesAdaptive(ctx, s3Client, bucketName, bounds, shards, mode)
 	}
-	results := make([]rangeResult, len(los))
-	g, gctx := errgroup.WithContext(ctx)
-	for i := range los {
-		g.Go(func() error {
-			sc, dm, e := listRange(gctx, s3Client, bucketName, los[i], his[i], mode)
-			if e != nil {
-				return e
-			}
-			results[i] = rangeResult{storageClasses: sc, deleteMarkers: dm}
-			return nil
-		})
-	}
-	if err := g.Wait(); err != nil {
+	if err != nil {
 		return nil, 0, 0, err
-	}
-
-	merged := make(map[string]StorageClassMetrics)
-	var deleteMarkers float64
-	for _, r := range results {
-		deleteMarkers += r.deleteMarkers
-		for sc, m := range r.storageClasses {
-			mm := merged[sc]
-			mm.CurrentSize += m.CurrentSize
-			mm.CurrentObjectNumber += m.CurrentObjectNumber
-			mm.NoncurrentSize += m.NoncurrentSize
-			mm.NoncurrentObjectNumber += m.NoncurrentObjectNumber
-			merged[sc] = mm
-		}
 	}
 	return merged, deleteMarkers, time.Since(start), nil
 }
