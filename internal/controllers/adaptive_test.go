@@ -362,9 +362,12 @@ func TestListRangesAdaptive_MoreThan1000Prefixes(t *testing.T) {
 		objs = append(objs, flatObjs(10, fmt.Sprintf("p%04d/%%02d", p))...)
 	}
 	for _, mode := range []listMode{modeVersions, modeObjectsV2} {
-		// 10 ms pages keep probes (a full scan of the fake, ~1 ms under -race)
-		// well below the guard ratio.
-		c := &fakeS3{objs: objs, pageSize: 1000, unversioned: mode == modeObjectsV2, pageDelay: 10 * time.Millisecond}
+		// The last range is 5 pages, so a steal must commit within 5 page
+		// times. A ListObjectsV2 probe is a full scan of the fake (~2.5 ms under
+		// -race locally, several times more on CI), and one split takes several
+		// probes. 50 ms pages leave room for that and keep probes far below
+		// the guard ratio.
+		c := &fakeS3{objs: objs, pageSize: 1000, unversioned: mode == modeObjectsV2, pageDelay: 50 * time.Millisecond}
 		lc := newLimitedClient(c, 8)
 		raw, err := discoverBoundaries(context.Background(), lc, "b", 8, discoverMaxDepth, mode)
 		require.NoError(t, err, mode.String())
