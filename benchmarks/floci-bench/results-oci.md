@@ -4,6 +4,199 @@ Real OCI Object Storage via its Amazon S3 Compatibility API (`TARGET=s3`),
 run from a laptop over the internet. Not comparable with
 `results-s3.md` (real AWS S3) or `results-floci.md` (local mock).
 
+## Adaptive sharding vs v2.7.0
+
+Date: 2026-11-21. Same buckets as below, both versions measured the same day
+from the same laptop, one after the other: branch 16:24-16:56, v2.7.0 17:02-17:35.
+Each configuration seeds 300,000 objects, measures 3 runs and deletes the objects.
+
+```bash
+TARGET=s3 ENDPOINT=https://<namespace>.compat.objectstorage.<region>.oraclecloud.com \
+REGION=<region> ACCESS_KEY=<customer secret key id> SECRET_KEY=<secret> \
+VERSIONS=0 DELETE_MARKERS=0 RUNS=3 BUCKET=<bucket> LAYOUT=<nested|flat> \
+[LATENCY=true LATENCY_REPS=5] ./benchmarks/floci-bench/run.sh
+```
+
+The branch runs added `LATENCY=true LATENCY_REPS=5`. v2.7.0 has no latency mode.
+
+| Layout | Bucket | Listing API | v2.7.0 median | Branch median | Change |
+|---|---|---|---|---|---|
+| nested | `s3-exp-wo` | ListObjectsV2 | 24.253s | 11.016s | -54.6% |
+| nested | `s3-exp-ver` | ListObjectVersions | 31.676s | 13.748s | -56.6% |
+| flat | `s3-exp-wo` | ListObjectsV2 | 23.267s | 12.182s | -47.7% |
+| flat | `s3-exp-ver` | ListObjectVersions | 31.029s | 11.828s | -61.9% |
+
+Counts matched the seeded data in all 24 runs (300,000 objects, no versions,
+no delete markers).
+
+- Flat buckets have no `/` prefixes, so v2.7.0 lists them as one sequential
+  range. The branch splits them at run time with `MaxKeys=2` probes.
+- Nested buckets start from the same 25 discovered ranges in both versions.
+  The branch also lets idle workers take over the tail of the longest ranges.
+- The v2.7.0 numbers are close to the 2026-11-20 runs below (20.9-27.2s),
+  so the gain comes from the code, not from a faster link.
+
+Probe cost on OCI (branch latency mode, 5 reps, median): a full page of 1,000
+entries takes 66-107 ms, a `MaxKeys=2` probe 38-43 ms, so a probe costs
+36-62% of a page. 25 pages listed in parallel finish 5.2-14.1x faster than
+listed one after another. Both APIs accept the non-ASCII marker `obj-я`.
+
+### nested: s3-exp-wo (ListObjectsV2)
+
+v2.7.0:
+
+```text
+Measuring S3UsageInfo (concurrency=25, runs=3)...
+  run 1: objects=300000  versions=0  deleteMarkers=0  size=292.97 MiB  duration=24.497s  (12246 entries/s)
+  run 2: objects=300000  versions=0  deleteMarkers=0  size=292.97 MiB  duration=24.253s  (12370 entries/s)
+  run 3: objects=300000  versions=0  deleteMarkers=0  size=292.97 MiB  duration=24.235s  (12379 entries/s)
+
+min=24.235s  median=24.253s  max=24.497s
+```
+
+Branch:
+
+```text
+Measuring S3UsageInfo (concurrency=25, runs=3)...
+  run 1: objects=300000  versions=0  deleteMarkers=0  size=292.97 MiB  duration=11.016s  (27232 entries/s)
+  run 2: objects=300000  versions=0  deleteMarkers=0  size=292.97 MiB  duration=10.735s  (27947 entries/s)
+  run 3: objects=300000  versions=0  deleteMarkers=0  size=292.97 MiB  duration=13.645s  (21985 entries/s)
+
+min=10.735s  median=11.016s  max=13.645s
+```
+
+### nested: s3-exp-ver (ListObjectVersions)
+
+v2.7.0:
+
+```text
+Measuring S3UsageInfo (concurrency=25, runs=3)...
+  run 1: objects=300000  versions=0  deleteMarkers=0  size=292.97 MiB  duration=30.687s  (9776 entries/s)
+  run 2: objects=300000  versions=0  deleteMarkers=0  size=292.97 MiB  duration=32.987s  (9095 entries/s)
+  run 3: objects=300000  versions=0  deleteMarkers=0  size=292.97 MiB  duration=31.676s  (9471 entries/s)
+
+min=30.687s  median=31.676s  max=32.987s
+```
+
+Branch:
+
+```text
+Measuring S3UsageInfo (concurrency=25, runs=3)...
+  run 1: objects=300000  versions=0  deleteMarkers=0  size=292.97 MiB  duration=7.482s  (40094 entries/s)
+  run 2: objects=300000  versions=0  deleteMarkers=0  size=292.97 MiB  duration=14.205s  (21119 entries/s)
+  run 3: objects=300000  versions=0  deleteMarkers=0  size=292.97 MiB  duration=13.748s  (21821 entries/s)
+
+min=7.482s  median=13.748s  max=14.205s
+```
+
+### flat: s3-exp-wo (ListObjectsV2)
+
+v2.7.0:
+
+```text
+Measuring S3UsageInfo (concurrency=25, runs=3)...
+  run 1: objects=300000  versions=0  deleteMarkers=0  size=292.97 MiB  duration=22.924s  (13087 entries/s)
+  run 2: objects=300000  versions=0  deleteMarkers=0  size=292.97 MiB  duration=24.55s  (12220 entries/s)
+  run 3: objects=300000  versions=0  deleteMarkers=0  size=292.97 MiB  duration=23.267s  (12894 entries/s)
+
+min=22.924s  median=23.267s  max=24.55s
+```
+
+Branch:
+
+```text
+Measuring S3UsageInfo (concurrency=25, runs=3)...
+  run 1: objects=300000  versions=0  deleteMarkers=0  size=292.97 MiB  duration=12.182s  (24626 entries/s)
+  run 2: objects=300000  versions=0  deleteMarkers=0  size=292.97 MiB  duration=12.42s  (24154 entries/s)
+  run 3: objects=300000  versions=0  deleteMarkers=0  size=292.97 MiB  duration=11.879s  (25255 entries/s)
+
+min=11.879s  median=12.182s  max=12.42s
+```
+
+### flat: s3-exp-ver (ListObjectVersions)
+
+v2.7.0:
+
+```text
+Measuring S3UsageInfo (concurrency=25, runs=3)...
+  run 1: objects=300000  versions=0  deleteMarkers=0  size=292.97 MiB  duration=31.029s  (9668 entries/s)
+  run 2: objects=300000  versions=0  deleteMarkers=0  size=292.97 MiB  duration=30.418s  (9863 entries/s)
+  run 3: objects=300000  versions=0  deleteMarkers=0  size=292.97 MiB  duration=31.371s  (9563 entries/s)
+
+min=30.418s  median=31.029s  max=31.371s
+```
+
+Branch:
+
+```text
+Measuring S3UsageInfo (concurrency=25, runs=3)...
+  run 1: objects=300000  versions=0  deleteMarkers=0  size=292.97 MiB  duration=6.183s  (48520 entries/s)
+  run 2: objects=300000  versions=0  deleteMarkers=0  size=292.97 MiB  duration=11.883s  (25247 entries/s)
+  run 3: objects=300000  versions=0  deleteMarkers=0  size=292.97 MiB  duration=11.828s  (25364 entries/s)
+
+min=6.183s  median=11.828s  max=11.883s
+```
+
+### Latency: s3-exp-wo, nested (branch)
+
+```text
+Latency (reps=5, objects=300000, layout=nested)
+
+ListObjectVersions
+  pos    MaxKeys    median       entries
+  0.00   unset      96ms         1000
+  0.00   2          39ms         2
+  0.50   unset      96ms         1000
+  0.50   2          40ms         2
+  0.99   unset      98ms         1000
+  0.99   2          43ms         2
+  25 pages: serial=2.946s  parallel=423ms  ratio=7.0x
+
+ListObjectsV2
+  pos    MaxKeys    median       entries
+  0.00   unset      93ms         1000
+  0.00   2          41ms         2
+  0.50   unset      97ms         1000
+  0.50   2          38ms         2
+  0.99   unset      72ms         1000
+  0.99   2          39ms         2
+  25 pages: serial=2.055s  parallel=256ms  ratio=8.0x
+
+Non-ASCII marker probe (MaxKeys=2):
+  ListObjectVersions   ok
+  ListObjectsV2        ok
+```
+
+### Latency: s3-exp-ver, flat (branch)
+
+```text
+Latency (reps=5, objects=300000, layout=flat)
+
+ListObjectVersions
+  pos    MaxKeys    median       entries
+  0.00   unset      99ms         1000
+  0.00   2          38ms         2
+  0.50   unset      89ms         1000
+  0.50   2          39ms         2
+  0.99   unset      107ms        1000
+  0.99   2          39ms         2
+  25 pages: serial=2.512s  parallel=484ms  ratio=5.2x
+
+ListObjectsV2
+  pos    MaxKeys    median       entries
+  0.00   unset      68ms         1000
+  0.00   2          40ms         2
+  0.50   unset      68ms         1000
+  0.50   2          40ms         2
+  0.99   unset      66ms         1000
+  0.99   2          38ms         2
+  25 pages: serial=1.883s  parallel=134ms  ratio=14.1x
+
+Non-ASCII marker probe (MaxKeys=2):
+  ListObjectVersions   ok
+  ListObjectsV2        ok
+```
+
 ## Versioning auto-detect: ListObjectsV2 vs ListObjectVersions
 
 Date: 2026-11-20. Same data in both buckets, so the runs compare the two

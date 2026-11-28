@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"context"
+	"errors"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -41,6 +42,43 @@ type fakeS3 struct {
 	versioningCalls int32
 	v2Calls         int32
 	brokenToken     bool // ListObjectsV2 reports IsTruncated without a NextContinuationToken
+
+	probeCalls int32         // calls with MaxKeys set (both APIs)
+	pageDelay  time.Duration // sleep before serving a call without MaxKeys (respects ctx)
+	probeDelay time.Duration // sleep before serving a call with MaxKeys (respects ctx)
+
+	failAfter  int32 // when > 0, every listing call after the first failAfter returns errFakeS3
+	failProbes bool  // every call with MaxKeys set returns errFakeS3
+	listCalls  int32 // listing calls (pages, probes, delimiter listings) seen by admit
+}
+
+var errFakeS3 = errors.New("fake s3 failure")
+
+// admit counts probe calls, applies the configured delay and returns the page
+// size for the call: min(pageSize, MaxKeys) when MaxKeys is set.
+func (f *fakeS3) admit(ctx context.Context, maxKeys *int32) (int, error) {
+	if n := atomic.AddInt32(&f.listCalls, 1); f.failAfter > 0 && n > f.failAfter {
+		return 0, errFakeS3
+	}
+	d, ps := f.pageDelay, f.pageSize
+	if maxKeys != nil {
+		atomic.AddInt32(&f.probeCalls, 1)
+		if f.failProbes {
+			return 0, errFakeS3
+		}
+		d = f.probeDelay
+		if int(*maxKeys) < ps {
+			ps = int(*maxKeys)
+		}
+	}
+	if d > 0 {
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-time.After(d):
+		}
+	}
+	return ps, nil
 }
 
 // enter records one in-flight call for concurrency tracking; call the result on exit.
@@ -74,9 +112,13 @@ func (f *fakeS3) GetBucketVersioning(_ context.Context, _ *s3.GetBucketVersionin
 // ListObjectsV2 models an unversioned listing: delete markers are skipped,
 // StartAfter is exclusive (inclusive with inclusiveMarker), and the
 // continuation token is the last returned key (exclusive).
-func (f *fakeS3) ListObjectsV2(_ context.Context, in *s3.ListObjectsV2Input, _ ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) {
+func (f *fakeS3) ListObjectsV2(ctx context.Context, in *s3.ListObjectsV2Input, _ ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) {
 	defer f.enter()()
 	atomic.AddInt32(&f.v2Calls, 1)
+	pageSize, err := f.admit(ctx, in.MaxKeys)
+	if err != nil {
+		return nil, err
+	}
 
 	prefix := aws.ToString(in.Prefix)
 	delim := aws.ToString(in.Delimiter)
@@ -120,7 +162,7 @@ func (f *fakeS3) ListObjectsV2(_ context.Context, in *s3.ListObjectsV2Input, _ .
 			start++
 		}
 	}
-	end := start + f.pageSize
+	end := start + pageSize
 	if end > len(entries) {
 		end = len(entries)
 	}
@@ -140,15 +182,19 @@ func (f *fakeS3) ListObjectsV2(_ context.Context, in *s3.ListObjectsV2Input, _ .
 	return out, nil
 }
 
-func (f *fakeS3) ListObjectVersions(_ context.Context, in *s3.ListObjectVersionsInput, _ ...func(*s3.Options)) (*s3.ListObjectVersionsOutput, error) {
+func (f *fakeS3) ListObjectVersions(ctx context.Context, in *s3.ListObjectVersionsInput, _ ...func(*s3.Options)) (*s3.ListObjectVersionsOutput, error) {
 	defer f.enter()()
 	atomic.AddInt32(&f.calls, 1)
+	pageSize, err := f.admit(ctx, in.MaxKeys)
+	if err != nil {
+		return nil, err
+	}
 
 	view := f.filtered(aws.ToString(in.Prefix))
 	if d := aws.ToString(in.Delimiter); d != "" {
 		return f.listDelimited(view, aws.ToString(in.Prefix), d, aws.ToString(in.KeyMarker)), nil
 	}
-	return f.listFlat(view, aws.ToString(in.KeyMarker), aws.ToString(in.VersionIdMarker)), nil
+	return f.listFlat(view, aws.ToString(in.KeyMarker), aws.ToString(in.VersionIdMarker), pageSize), nil
 }
 
 func (f *fakeS3) filtered(prefix string) []fakeObj {
@@ -164,7 +210,7 @@ func (f *fakeS3) filtered(prefix string) []fakeObj {
 	return out
 }
 
-func (f *fakeS3) listFlat(view []fakeObj, km, vm string) *s3.ListObjectVersionsOutput {
+func (f *fakeS3) listFlat(view []fakeObj, km, vm string, pageSize int) *s3.ListObjectVersionsOutput {
 	start := 0
 	switch {
 	case km == "":
@@ -184,7 +230,7 @@ func (f *fakeS3) listFlat(view []fakeObj, km, vm string) *s3.ListObjectVersionsO
 			start = sort.Search(len(view), func(i int) bool { return view[i].key > km })
 		}
 	}
-	end := start + f.pageSize
+	end := start + pageSize
 	if end > len(view) {
 		end = len(view)
 	}
